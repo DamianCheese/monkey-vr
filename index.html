@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Monkey VR, step 1</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<script src="https://cdn.jsdelivr.net/npm/aframe@1.6.0/dist/aframe.min.js"></script>
+<style>
+  html, body { margin: 0; height: 100%; background: #868a90; }
+  #hud { position: fixed; top: 12px; left: 12px; z-index: 5; max-width: 270px; padding: 10px 14px;
+         border-radius: 8px; background: rgba(28, 30, 34, .74); color: #eceef1;
+         font: 13px/1.5 system-ui, sans-serif; pointer-events: none; }
+  #hud p { margin: 0 0 6px; }
+  #hud p:last-child { margin: 0; }
+  #hud b { color: #fff; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <p><b>Step 1: base environment, monkey and mirror</b></p>
+  <p>Desktop preview: drag to look, W A S D to walk, hold Q or E to raise the left or right hand.</p>
+  <p>Quest 3: press the VR button at the bottom right.</p>
+</div>
+
+<a-scene renderer="antialias: true; highRefreshRate: true" background="color: #868a90"
+         fog="type: linear; color: #868a90; near: 12; far: 70">
+  <a-entity light="type: hemisphere; color: #ffffff; groundColor: #80848a; intensity: 1.7"></a-entity>
+  <a-entity light="type: directional; color: #ffffff; intensity: 1.3" position="-1.5 4 3"></a-entity>
+
+  <a-entity baseplate></a-entity>
+  <a-entity mirror="width: 2.4; height: 2.4; res: 1024" position="0 1.35 -2.4"></a-entity>
+
+  <a-entity id="rig">
+    <a-entity id="cam" camera="near: 0.05; far: 300" position="0 1.6 0"
+              look-controls wasd-controls="acceleration: 30"></a-entity>
+  </a-entity>
+
+  <a-entity monkey></a-entity>
+</a-scene>
+
+<script>
+const THREE = AFRAME.THREE;
+const MIRROR_LAYER = 4;   // layers 1 and 2 are reserved by three.js for the XR eyes
+const UP = new THREE.Vector3(0, 1, 0);
+
+/* ------------------------------------------------------------------ */
+/* Baseplate: large flat grey slab with a very faint grid for depth cues */
+/* ------------------------------------------------------------------ */
+AFRAME.registerComponent('baseplate', {
+  init() {
+    const c = document.createElement('canvas');
+    c.width = c.height = 128;
+    const g = c.getContext('2d');
+    g.fillStyle = '#9a9da3'; g.fillRect(0, 0, 128, 128);
+    g.strokeStyle = '#8d9096'; g.lineWidth = 4; g.strokeRect(0, 0, 128, 128);
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(400, 400);
+    tex.anisotropy = 8;
+    const side = new THREE.MeshBasicMaterial({ color: '#8d9096' });
+    const top = new THREE.MeshBasicMaterial({ map: tex });
+    const slab = new THREE.Mesh(new THREE.BoxGeometry(400, 1, 400), [side, side, top, side, side, side]);
+    slab.position.y = -0.5;   // top surface sits at y = 0
+    this.el.setObject3D('mesh', slab);
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* Mirror: true planar reflection, re-rendered for every eye.           */
+/* The virtual camera sits at the reflected eye position and uses an    */
+/* off-axis frustum cropped exactly to the mirror rectangle, so every   */
+/* texel of the render target lands on the glass and the near plane is  */
+/* the mirror plane itself (nothing behind the glass is drawn).         */
+/* ------------------------------------------------------------------ */
+AFRAME.registerComponent('mirror', {
+  schema: { width: { default: 2.4 }, height: { default: 2.4 }, res: { default: 1024 } },
+
+  init() {
+    const { width: w, height: h, res } = this.data;
+    this.rt = new THREE.WebGLRenderTarget(res, res, { samples: 4, type: THREE.HalfFloatType });
+    this.vc = new THREE.PerspectiveCamera();
+    this.vc.layers.enable(MIRROR_LAYER);          // the reflection also sees the mirror-only body parts
+    this.tm = new THREE.Matrix4();
+    const T = this.t = { basis: new THREE.Matrix4() };
+    ['mp', 'cp', 'pe', 'x', 'y', 'n', 'pa', 'pb', 'pc', 'vr', 'vu', 'vn', 'ea', 'eb', 'ec']
+      .forEach(k => { T[k] = new THREE.Vector3(); });
+
+    const material = new THREE.ShaderMaterial({
+      uniforms: { tDiffuse: { value: this.rt.texture }, textureMatrix: { value: this.tm } },
+      vertexShader: `
+uniform mat4 textureMatrix;
+varying vec4 vUv;
+void main() {
+  vUv = textureMatrix * vec4(position, 1.0);
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}`,
+      fragmentShader: `
+uniform sampler2D tDiffuse;
+varying vec4 vUv;
+void main() {
+  gl_FragColor = vec4(texture2DProj(tDiffuse, vUv).rgb * vec3(0.96, 0.98, 1.0), 1.0);
+#include <tonemapping_fragment>
+#include <colorspace_fragment>
+}`
+    });
+    const mesh = this.mesh = new THREE.Mesh(new THREE.PlaneGeometry(w, h), material);
+    // three.js calls this once per eye in WebXR, with that eye's camera.
+    mesh.onBeforeRender = (renderer, scene, camera) => this.reflect(renderer, scene, camera);
+    this.el.setObject3D('mesh', mesh);
+
+    // Simple dark frame around the glass
+    const fm = new THREE.MeshLambertMaterial({ color: '#3b3e44' }), b = 0.12, frame = new THREE.Group();
+    [[0, h / 2 + b / 2, w + 2 * b, b], [0, -h / 2 - b / 2, w + 2 * b, b],
+     [-w / 2 - b / 2, 0, b, h], [w / 2 + b / 2, 0, b, h]].forEach(([x, y, sx, sy]) => {
+      const bar = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, 0.1), fm);
+      bar.position.set(x, y, -0.04);
+      frame.add(bar);
+    });
+    this.el.object3D.add(frame);
+  },
+
+  reflect(renderer, scene, camera) {
+    const T = this.t, m = this.mesh, vc = this.vc, { width, height } = this.data;
+    m.updateMatrixWorld();
+    T.mp.setFromMatrixPosition(m.matrixWorld);
+    T.x.setFromMatrixColumn(m.matrixWorld, 0).normalize();
+    T.y.setFromMatrixColumn(m.matrixWorld, 1).normalize();
+    T.n.crossVectors(T.x, T.y);                                   // mirror normal (faces the player)
+    T.cp.setFromMatrixPosition(camera.matrixWorld);               // this eye, in world space
+    const dist = T.pe.subVectors(T.cp, T.mp).dot(T.n);
+    if (dist <= 0.01) return;                                     // looking at the back of the mirror
+    T.pe.copy(T.cp).addScaledVector(T.n, -2 * dist);              // eye reflected through the glass
+
+    // Mirror corners as seen by a camera behind the glass (its right axis is the mirror's -x)
+    T.pa.copy(T.mp).addScaledVector(T.x, width / 2).addScaledVector(T.y, -height / 2);
+    T.pb.copy(T.mp).addScaledVector(T.x, -width / 2).addScaledVector(T.y, -height / 2);
+    T.pc.copy(T.mp).addScaledVector(T.x, width / 2).addScaledVector(T.y, height / 2);
+    T.vr.subVectors(T.pb, T.pa).normalize();
+    T.vu.subVectors(T.pc, T.pa).normalize();
+    T.vn.crossVectors(T.vr, T.vu);
+    T.ea.subVectors(T.pa, T.pe); T.eb.subVectors(T.pb, T.pe); T.ec.subVectors(T.pc, T.pe);
+
+    vc.position.copy(T.pe);
+    vc.quaternion.setFromRotationMatrix(T.basis.makeBasis(T.vr, T.vu, T.vn));
+    vc.updateMatrixWorld(true);
+    // Off-axis frustum through the mirror rectangle; near plane = mirror plane
+    vc.projectionMatrix.makePerspective(T.vr.dot(T.ea), T.vr.dot(T.eb), T.vu.dot(T.ec), T.vu.dot(T.ea), dist, dist + 300);
+    vc.projectionMatrixInverse.copy(vc.projectionMatrix).invert();
+
+    // Projective texture matrix: mirror surface point -> reflection texture coordinate
+    this.tm.set(0.5, 0, 0, 0.5, 0, 0.5, 0, 0.5, 0, 0, 0.5, 0.5, 0, 0, 0, 1)
+      .multiply(vc.projectionMatrix).multiply(vc.matrixWorldInverse).multiply(m.matrixWorld);
+
+    // Render the world into the target (without the mirror itself), then restore renderer state
+    m.visible = false;
+    const xrOn = renderer.xr.enabled, prev = renderer.getRenderTarget(), shadows = renderer.shadowMap.autoUpdate;
+    renderer.xr.enabled = false;
+    renderer.shadowMap.autoUpdate = false;
+    renderer.setRenderTarget(this.rt);
+    renderer.state.buffers.depth.setMask(true);
+    if (renderer.autoClear === false) renderer.clear();
+    renderer.render(scene, vc);
+    renderer.xr.enabled = xrOn;
+    renderer.shadowMap.autoUpdate = shadows;
+    renderer.setRenderTarget(prev);
+    if (camera.viewport) renderer.state.viewport(camera.viewport);   // back to this eye's viewport
+    m.visible = true;
+  },
+
+  remove() {
+    this.rt.dispose(); this.mesh.material.dispose(); this.mesh.geometry.dispose();
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* Monkey: procedural grey capuchin/gorilla-style avatar.               */
+/* Head, torso, legs and tail live on the mirror-only layer so they     */
+/* never block your view; arms and hands are visible to you and in      */
+/* the mirror. Arms use 2-bone IK from the shoulders to the controllers.*/
+/* ------------------------------------------------------------------ */
+AFRAME.registerComponent('monkey', {
+  init() {
+    const V = () => new THREE.Vector3(), Q = () => new THREE.Quaternion();
+    this.t = {
+      hp: V(), hq: Q(), pos: [V(), V()], rot: [Q(), Q()], has: [false, false], yaw: 0,
+      f: V(), o: V(), S: V(), A: V(), P: V(), fw: V(), d: V(), p: V(), e: V(), sv: V(),
+      m: new THREE.Matrix4(), scl: V(), eu: new THREE.Euler()
+    };
+    this.keys = {}; this.raise = [0, 0];
+    addEventListener('keydown', e => { this.keys[e.code] = true; });
+    addEventListener('keyup', e => { this.keys[e.code] = false; });
+
+    const FUR = '#9a9ea6', DARK = '#5d6168', FACE = '#e3ddd5', BELLY = '#c4c7cc', INK = '#202226';
+    const root = this.el.object3D;                       // sits at the origin, so local = world
+    const mats = {}, mat = c => mats[c] || (mats[c] = new THREE.MeshLambertMaterial({ color: c }));
+    const SPH = new THREE.SphereGeometry(1, 20, 14);
+    const CYL = new THREE.CylinderGeometry(0.8, 1, 1, 12);
+    const CAP = new THREE.CapsuleGeometry(0.011, 0.04, 4, 8);
+    const ball = (p, c, x, y, z, rx, ry = rx, rz = rx) => {
+      const m = new THREE.Mesh(SPH, mat(c));
+      m.position.set(x, y, z); m.scale.set(rx, ry, rz); p.add(m); return m;
+    };
+    const mirrorOnly = o => { o.traverse(n => n.layers.set(MIRROR_LAYER)); return o; };
+
+    /* Head (faces -Z, like the camera) */
+    const head = this.head = new THREE.Group(); root.add(head);
+    this.eyes = [];
+    ball(head, FUR, 0, 0, 0, .15, .145, .15);                 // cranium
+    ball(head, DARK, 0, .035, .012, .153, .125, .153);        // darker cap
+    ball(head, FACE, 0, -.025, -.075, .105, .105, .085);      // face patch
+    ball(head, '#efe9e2', 0, -.05, -.12, .07, .055, .05);     // muzzle
+    [-1, 1].forEach(s => {
+      ball(head, INK, s * .014, -.04, -.168, .007);           // nostril
+      ball(head, DARK, s * .148, .01, 0, .02, .04, .04);      // ear
+      ball(head, '#d8b4ae', s * .16, .01, -.003, .012, .026, .026);   // inner ear
+      const eye = new THREE.Group(); eye.position.set(s * .055, .03, -.12); head.add(eye);
+      ball(eye, '#ffffff', 0, 0, 0, .045);                    // big eye white
+      ball(eye, '#15161a', 0, 0, -.02, .03);                  // large pupil
+      ball(eye, '#ffffff', .012, .013, -.048, .009);          // sparkle
+      this.eyes.push(eye);
+    });
+    const mouth = new THREE.Mesh(new THREE.TorusGeometry(.02, .0045, 6, 14, Math.PI), mat(INK));
+    mouth.rotation.z = Math.PI; mouth.position.set(0, -.06, -.164); head.add(mouth);   // smile
+
+    /* Torso + tail, positioned under the head every frame */
+    const body = this.body = new THREE.Group(); root.add(body);
+    const torso = this.torso = new THREE.Group(); body.add(torso);
+    ball(torso, FUR, 0, 0, 0, .19, .25, .15);
+    ball(torso, BELLY, 0, -.03, -.06, .13, .19, .1);
+    const tailPath = new THREE.CatmullRomCurve3([[0, -.2, .1], [0, -.3, .3], [0, -.27, .5], [0, -.1, .58], [0, .05, .5]]
+      .map(p => new THREE.Vector3(...p)));
+    torso.add(new THREE.Mesh(new THREE.TubeGeometry(tailPath, 20, .022, 8), mat(DARK)));
+    mirrorOnly(head); mirrorOnly(body);
+
+    /* Limbs: two cylinders + elbow/knee ball each, placed by IK in world space */
+    const limb = (r1, r2, rj, mirror) => {
+      const L = { up: new THREE.Mesh(CYL, mat(FUR)), lo: new THREE.Mesh(CYL, mat(FUR)), j: ball(root, FUR, 0, 0, 0, rj), r1, r2 };
+      root.add(L.up, L.lo);
+      if (mirror) [L.up, L.lo, L.j].forEach(o => o.layers.set(MIRROR_LAYER));
+      return L;
+    };
+    this.arms = [limb(.05, .045, .047), limb(.05, .045, .047)];
+    this.legs = [limb(.08, .065, .075, true), limb(.08, .065, .075, true)];
+    this.sh = [0, 1].map(() => ball(root, FUR, 0, 0, 0, .066));                       // shoulders
+    this.feet = [0, 1].map(() => { const f = ball(root, DARK, 0, .04, 0, .055, .04, .1); f.layers.set(MIRROR_LAYER); return f; });
+
+    /* Hands: index 0 = left, 1 = right. Palm, wrist, four fingers, thumb. */
+    this.hands = [-1, 1].map(s => {
+      const g = new THREE.Group(); root.add(g);
+      ball(g, DARK, 0, 0, 0, .034, .05, .055);
+      ball(g, DARK, 0, 0, .06, .04);
+      for (let i = 0; i < 4; i++) {
+        const f = new THREE.Group(); f.position.set(0, .036 - i * .024, -.04); f.rotation.y = s * .55; g.add(f);
+        const c = new THREE.Mesh(CAP, mat(DARK)); c.rotation.x = Math.PI / 2; c.position.z = -.031; f.add(c);
+      }
+      const th = new THREE.Group(); th.position.set(-s * .004, .05, -.015); th.rotation.set(.6, s * .3, 0); g.add(th);
+      const t = new THREE.Mesh(CAP, mat(DARK)); t.scale.setScalar(1.2); t.rotation.x = Math.PI / 2; t.position.z = -.03; th.add(t);
+      return g;
+    });
+  },
+
+  fromXR(tr, M, p, q) { this.t.m.fromArray(tr.matrix).premultiply(M).decompose(p, q, this.t.scl); },
+  w(v, x, y, z) { return v.set(x, y, z).applyAxisAngle(UP, this.t.yaw).add(this.t.o); },   // body space -> world
+
+  seg(m, a, b, r) {                       // stretch a unit cylinder between two points
+    const v = this.t.sv.subVectors(b, a), len = Math.max(v.length(), 1e-4);
+    m.position.addVectors(a, b).multiplyScalar(.5);
+    m.quaternion.setFromUnitVectors(UP, v.divideScalar(len));
+    m.scale.set(r, len, r);
+  },
+
+  limb(L, S, H, P, l1, l2) {              // 2-bone IK: shoulder S, hand H, elbow bends toward pole P
+    const T = this.t, d = T.d.subVectors(H, S);
+    let D = d.length(), k = 1;
+    if (D > (l1 + l2) * .999) k = D / ((l1 + l2) * .999);      // stretchy arms: never detach
+    const a1 = l1 * k, a2 = l2 * k;
+    D = Math.max(D, .02); d.divideScalar(D);
+    const a = (a1 * a1 - a2 * a2 + D * D) / (2 * D), h = Math.sqrt(Math.max(a1 * a1 - a * a, 0));
+    T.p.copy(P).addScaledVector(d, -P.dot(d));
+    if (T.p.lengthSq() < 1e-6) T.p.set(1, 0, 0).addScaledVector(d, -d.x);
+    T.p.normalize();
+    T.e.copy(S).addScaledVector(d, a).addScaledVector(T.p, h);
+    this.seg(L.up, S, T.e, L.r1); this.seg(L.lo, T.e, H, L.r2); L.j.position.copy(T.e);
+  },
+
+  tick(time, delta) {
+    const sc = this.el.sceneEl, xr = sc.renderer.xr, T = this.t, dt = Math.min(delta, 100) / 1000;
+    const rig = document.getElementById('rig').object3D, cam = document.getElementById('cam').object3D;
+
+    /* 1. Poses: headset + controller grips straight from this frame's XRFrame (no lag) */
+    let headOK = false;
+    if (xr.isPresenting) {
+      const frame = sc.frame || (xr.getFrame && xr.getFrame()), ref = xr.getReferenceSpace();
+      if (frame && ref) {
+        rig.updateMatrixWorld();
+        const vp = frame.getViewerPose(ref);
+        if (vp) { this.fromXR(vp.transform, rig.matrixWorld, T.hp, T.hq); headOK = true; }
+        for (const src of frame.session.inputSources) {
+          const i = src.handedness === 'left' ? 0 : src.handedness === 'right' ? 1 : -1;
+          const p = i >= 0 && src.gripSpace ? frame.getPose(src.gripSpace, ref) : null;
+          if (p) { this.fromXR(p.transform, rig.matrixWorld, T.pos[i], T.rot[i]); T.has[i] = true; }
+        }
+      }
+    } else { T.has[0] = T.has[1] = false; }
+    if (!headOK) { cam.getWorldPosition(T.hp); cam.getWorldQuaternion(T.hq); }   // desktop preview
+
+    const hp = T.hp, f = T.f.set(0, 0, -1).applyQuaternion(T.hq), flat = f.x * f.x + f.z * f.z > .0004;
+    const hy = flat ? Math.atan2(-f.x, -f.z) : T.yaw;
+    if (f.x * f.x + f.z * f.z > .04) {                       // body yaw follows the head, smoothed
+      const a = Math.atan2(Math.sin(hy - T.yaw), Math.cos(hy - T.yaw));
+      T.yaw += a * (1 - Math.exp(-6 * dt));
+    }
+
+    /* 2. Desktop hands (also the fallback when a controller is not tracked) */
+    for (let i = 0; i < 2; i++) if (!T.has[i]) {
+      const s = i ? 1 : -1, up = this.keys[i ? 'KeyE' : 'KeyQ'] ? 1 : 0;
+      this.raise[i] += (up - this.raise[i]) * (1 - Math.exp(-8 * dt));
+      const r = this.raise[i], wv = Math.sin(time * .012 + i * 2) * .07 * r;
+      T.pos[i].set(s * .26 + wv * .5, -.3 + .32 * r + wv, -.5 - .05 * r).applyAxisAngle(UP, hy).add(hp);
+      T.rot[i].setFromEuler(T.eu.set(-.5, hy, 0, 'YXZ'));
+    }
+
+    /* 3. Head, torso, blink */
+    T.o.set(hp.x, 0, hp.z);
+    this.head.position.copy(hp); this.head.quaternion.copy(T.hq);
+    this.body.position.copy(T.o); this.body.rotation.y = T.yaw;
+    this.torso.position.set(0, hp.y - .42, .06);
+    const blink = (time % 4200) > 4050 ? .1 : 1;
+    this.eyes.forEach(e => { e.scale.y = blink; });
+
+    /* 4. Arms: shoulders (on the body) -> wrists (just behind each controller grip) */
+    for (let i = 0; i < 2; i++) {
+      const s = i ? 1 : -1;
+      this.w(T.S, s * .21, hp.y - .3, .06);
+      T.A.set(0, 0, .07).applyQuaternion(T.rot[i]).add(T.pos[i]);
+      T.P.set(s * .5, -1, .45).applyAxisAngle(UP, T.yaw);    // elbows hang down, out and back
+      this.limb(this.arms[i], T.S, T.A, T.P, .34, .36);
+      this.sh[i].position.copy(T.S);
+      this.hands[i].position.copy(T.pos[i]); this.hands[i].quaternion.copy(T.rot[i]);
+    }
+
+    /* 5. Legs: hips under the torso, feet planted on the floor, knees bend forward when you crouch */
+    T.fw.set(0, 0, -1).applyAxisAngle(UP, T.yaw);
+    for (let i = 0; i < 2; i++) {
+      const s = i ? 1 : -1;
+      this.w(T.S, s * .1, Math.max(hp.y - .68, .2), .05);
+      this.w(T.A, s * .13, .07, 0);
+      T.P.copy(T.fw); T.P.y = .1;
+      this.limb(this.legs[i], T.S, T.A, T.P, .5, .5);
+      this.feet[i].position.copy(T.A).addScaledVector(T.fw, .04);
+      this.feet[i].position.y = .04; this.feet[i].rotation.y = T.yaw;
+    }
+  }
+});
+</script>
+</body>
+</html>
